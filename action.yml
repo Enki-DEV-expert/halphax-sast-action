@@ -1,0 +1,64 @@
+name: 'HALPHAX SAST scan'
+description: >-
+  Zips the checked-out repository and sends it to your HALPHAX tenant's existing
+  source-code scanning module (POST /v1/assets/{id}/sast). Requires a HALPHAX
+  account with the "sast" module licensed and an asset already created for this
+  repository — this action does not create one. Fails the job when a finding at
+  or above `fail-on-severity` is found.
+inputs:
+  api-base:
+    description: 'Your HALPHAX API base URL, e.g. https://app.halphax.com'
+    required: true
+  api-token:
+    description: 'A HALPHAX bearer token with access to the asset below. Pass it from a repository secret, never hard-coded.'
+    required: true
+  asset-id:
+    description: 'The HALPHAX asset id (UUID) this repository maps to.'
+    required: true
+  fail-on-severity:
+    description: 'Fail the job when any finding is at this severity or above: critical, high, medium, low, or never.'
+    required: false
+    default: 'high'
+runs:
+  using: 'composite'
+  steps:
+    - name: Zip the repository
+      shell: bash
+      run: |
+        cd "${GITHUB_WORKSPACE}"
+        zip -r -q /tmp/halphax-repo.zip . -x '.git/*'
+    - name: Scan with HALPHAX SAST
+      shell: bash
+      run: |
+        set -euo pipefail
+        resp="$(curl -sS --fail-with-body \
+          -H "Authorization: Bearer ${{ inputs.api-token }}" \
+          --data-binary @/tmp/halphax-repo.zip \
+          "${{ inputs.api-base }}/v1/assets/${{ inputs.asset-id }}/sast?filename=repo.zip")"
+        echo "$resp" > /tmp/halphax-sast-result.json
+        files_scanned="$(echo "$resp" | jq -r '.files_scanned')"
+        count="$(echo "$resp" | jq '.findings | length')"
+        {
+          echo "### HALPHAX SAST scan"
+          echo "Files scanned: ${files_scanned}. Findings: ${count}."
+          if [ "$count" -gt 0 ]; then
+            echo
+            echo "| Severity | Rule | File | Message |"
+            echo "|---|---|---|---|"
+            echo "$resp" | jq -r '.findings[] | "| \(.severity) | \(.rule_id) | \(.file):\(.line) | \(.message) |"'
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"
+        threshold="${{ inputs.fail-on-severity }}"
+        if [ "$threshold" = "never" ]; then exit 0; fi
+        case "$threshold" in
+          critical) levels='["critical"]' ;;
+          high) levels='["critical","high"]' ;;
+          medium) levels='["critical","high","medium"]' ;;
+          low) levels='["critical","high","medium","low"]' ;;
+          *) echo "fail-on-severity must be critical, high, medium, low or never" >&2; exit 2 ;;
+        esac
+        hit="$(echo "$resp" | jq --argjson levels "$levels" '[.findings[] | select(.severity as $s | $levels | index($s))] | length')"
+        if [ "$hit" -gt 0 ]; then
+          echo "::error::${hit} finding(s) at or above '${threshold}' severity."
+          exit 1
+        fi
